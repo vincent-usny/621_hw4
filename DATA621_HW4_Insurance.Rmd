@@ -1,0 +1,630 @@
+---
+title: 'Homework 4: Auto Insurance Crash Prediction'
+author: "Group 2"
+date: "4/20/2026"
+output:
+  word_document:
+    toc: true
+    toc_depth: '3'
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+## Introduction
+
+This analysis builds crash prediction models for an auto insurer using 8,161 customer records. We fit binary logistic regression models to predict whether a driver will crash, and linear regression models to estimate the cost if they do. The dataset covers driver behavior, demographics, vehicle info, and lifestyle signals.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 7,
+  fig.height = 4
+)
+```
+
+```{r libraries}
+select <- dplyr::select
+library(MASS)
+library(tidyverse)
+library(caret)
+library(pROC)
+library(corrplot)
+library(gridExtra)
+library(MASS)
+library(car)
+library(knitr)
+```
+
+
+# Data Exploration
+
+## Load Data
+
+```{r load-data}
+train_raw <- read.csv("https://github.com/vincent-usny/621_hw4/raw/refs/heads/main/insurance_training_data.csv")
+eval_raw  <- read.csv("https://github.com/vincent-usny/621_hw4/raw/refs/heads/main/insurance-evaluation-data.csv")
+
+tibble(
+  Variable = names(train_raw),
+  Type     = sapply(train_raw, class),
+  Sample   = sapply(train_raw, function(x) paste(head(na.omit(x), 3), collapse = ", "))
+) %>%
+  kable(caption = "Dataset Overview (8,161 rows, 26 variables)")
+```
+
+## Clean Currency Columns
+
+Dollar-sign and comma formatting in INCOME, HOME_VAL, BLUEBOOK, and OLDCLAIM
+must be stripped before any numeric operations.
+
+```{r clean-currency}
+clean_currency <- function(x) {
+  x %>%
+    str_remove_all("\\$") %>%
+    str_remove_all(",") %>%
+    as.numeric()
+}
+
+clean_df <- function(df) {
+  df %>%
+    mutate(across(c(INCOME, HOME_VAL, BLUEBOOK, OLDCLAIM), clean_currency))
+}
+
+train <- clean_df(train_raw)
+eval  <- clean_df(eval_raw)
+```
+
+## Descriptive Statistics
+
+```{r descriptive-stats}
+train %>%
+  dplyr::select(INDEX, TARGET_FLAG, TARGET_AMT, KIDSDRIV, AGE, HOMEKIDS,
+         YOJ, INCOME, HOME_VAL, TRAVTIME, BLUEBOOK, TIF,
+         OLDCLAIM, CLM_FREQ, MVR_PTS, CAR_AGE) %>%
+  summarise(across(
+    everything(),
+    list(
+      mean   = ~mean(.x, na.rm = TRUE),
+      median = ~median(.x, na.rm = TRUE),
+      sd     = ~sd(.x, na.rm = TRUE),
+      pct_na = ~mean(is.na(.x)) * 100
+    ),
+    .names = "{.col}||{.fn}"
+  )) %>%
+  pivot_longer(
+    everything(),
+    names_to  = c("variable", ".value"),
+    names_sep = "\\|\\|"
+  ) %>%
+  filter(variable != "INDEX") %>%
+  mutate(across(where(is.numeric), ~round(.x, 2))) %>%
+  kable(caption = "Descriptive Statistics for Numeric Variables")
+```
+
+MVR points (or DMV violation points) are a system used by motor vehicle departments (e.g., NY DMV) to track high-risk drivers, assigning points to a license based on convictions for moving violations.
+
+The average driver is around 45 years old with a median income of $54,028. MVR points and claim frequency are right-skewed, indicating most drivers are clean, but a small group is accumulating risk fast. Missing data is modest, topping out at 6.4% for JOB, and is handled via median/mode imputation with missingness flags retained.
+
+## Missing Values
+
+```{r missing-values}
+train %>%
+  summarise(across(everything(), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") %>%
+  filter(n_missing > 0) %>%
+  mutate(pct_missing = round(n_missing / nrow(train) * 100, 2)) %>%
+  arrange(desc(n_missing)) %>%
+  kable(caption = "Variables with Missing Values")
+```
+
+## Distribution of Target Variables
+
+```{r target-dist}
+p1 <- train %>%
+  count(TARGET_FLAG) %>%
+  mutate(TARGET_FLAG = factor(TARGET_FLAG, labels = c("No Crash", "Crash"))) %>%
+  ggplot(aes(x = TARGET_FLAG, y = n, fill = TARGET_FLAG)) +
+  geom_col(show.legend = FALSE) +
+  labs(title = "TARGET_FLAG Distribution", x = NULL, y = "Count") +
+  theme_minimal()
+
+p2 <- train %>%
+  filter(TARGET_FLAG == 1) %>%
+  ggplot(aes(x = TARGET_AMT)) +
+  geom_histogram(bins = 40, fill = "steelblue", color = "white") +
+  labs(title = "TARGET_AMT (Crash Cases Only)", x = "Crash Cost", y = "Count") +
+  theme_minimal()
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+The target classes are imbalanced: roughly 26% of records are crash cases.
+TARGET_AMT is right-skewed among crash cases, suggesting a log transform may
+be warranted for the linear regression model.
+
+About 26.4% of records are crash cases. Among crash cases, the average payout is $5,702 with a median of $4,104, and a long right tail reaching over $107,000. That skew is why we model log(TARGET_AMT) rather than the raw value.
+
+## Numeric Variable Distributions by TARGET_FLAG
+
+```{r numeric-boxplots, fig.height=10}
+numeric_vars <- train %>%
+  dplyr::select(TARGET_FLAG, AGE, INCOME, HOME_VAL, BLUEBOOK, TRAVTIME,
+         MVR_PTS, CLM_FREQ, OLDCLAIM, TIF, YOJ) %>%
+  pivot_longer(-TARGET_FLAG, names_to = "variable", values_to = "value") %>%
+  mutate(TARGET_FLAG = factor(TARGET_FLAG, labels = c("No Crash", "Crash")))
+```
+
+```{r}
+ggplot(numeric_vars, aes(x = TARGET_FLAG, y = value, fill = TARGET_FLAG)) +
+  geom_boxplot(outlier.size = 0.5, show.legend = FALSE) +
+  facet_wrap(~variable, scales = "free_y", ncol = 3) +
+  labs(title = "Numeric Variables by Crash Status", x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+MVR points and claim frequency show the clearest separation between crash and non-crash drivers, as expected. Commute distance (TRAVTIME) also skews higher for crash cases. Income and home value lean slightly lower for crash drivers, consistent with the theory that financial stability correlates with safer driving.
+
+## Categorical Variable Crash Rates
+
+```{r cat-crash-rates, fig.height=8}
+cat_vars <- c("CAR_USE", "CAR_TYPE", "EDUCATION", "JOB",
+              "MSTATUS", "SEX", "REVOKED", "RED_CAR",
+              "PARENT1", "URBANICITY")
+
+train %>%
+  select(TARGET_FLAG, all_of(cat_vars)) %>%
+  pivot_longer(-TARGET_FLAG, names_to = "variable", values_to = "value") %>%
+  group_by(variable, value) %>%
+  summarise(crash_rate = mean(TARGET_FLAG, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = reorder(value, crash_rate), y = crash_rate, fill = crash_rate)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  facet_wrap(~variable, scales = "free_y", ncol = 2) +
+  scale_fill_gradient(low = "lightblue", high = "firebrick") +
+  labs(title = "Crash Rate by Categorical Variable Level",
+       x = NULL, y = "Crash Rate") +
+  theme_minimal(base_size = 8)
+```
+
+The urbanicity split is striking: urban drivers crash at 31.4% vs. just 6.9% for rural drivers. Revoked licenses nearly double the crash rate (44.3% vs. 23.9%), and commercial vehicle use pushes it to 34.6%. The red car effect, on the other hand, is essentially zero (25.9% vs. 26.6%). The urban legend does not hold up.
+
+## Correlation Matrix (Numeric Variables)
+
+```{r correlation-matrix}
+train %>%
+  select(TARGET_FLAG, TARGET_AMT, AGE, INCOME, HOME_VAL, BLUEBOOK,
+         TRAVTIME, MVR_PTS, CLM_FREQ, OLDCLAIM, TIF, YOJ,
+         KIDSDRIV, HOMEKIDS, CAR_AGE) %>%
+  drop_na() %>%
+  cor() %>%
+  corrplot(method = "color", type = "lower", tl.cex = 0.7,
+           title = "Correlation Matrix", mar = c(0,0,2,0))
+```
+
+Key observations from the correlation matrix: MVR_PTS and CLM_FREQ show
+positive correlation with TARGET_FLAG as expected. OLDCLAIM and CLM_FREQ
+are moderately correlated with each other, suggesting possible
+multicollinearity if both are included.
+
+MVR points, claim frequency, and OLDCLAIM are the strongest numeric correlates 
+of TARGET_FLAG. CLM_FREQ and OLDCLAIM are moderately correlated with each other, 
+which we account for in model building.
+
+
+# Data Preparation
+
+## Imputation Strategy
+
+```{r imputation}
+# Median imputation for numeric, mode for categorical
+get_mode <- function(x) {
+  ux <- na.omit(unique(x))
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+# Store medians/modes from training set only (avoid data leakage)
+medians <- train %>%
+  summarise(
+    AGE     = median(AGE,     na.rm = TRUE),
+    YOJ     = median(YOJ,     na.rm = TRUE),
+    INCOME  = median(INCOME,  na.rm = TRUE),
+    HOME_VAL= median(HOME_VAL,na.rm = TRUE),
+    CAR_AGE = median(CAR_AGE, na.rm = TRUE)
+  )
+
+job_mode <- get_mode(train$JOB)
+
+impute_df <- function(df) {
+  df %>%
+    mutate(
+      AGE_MISSING     = as.integer(is.na(AGE)),
+      YOJ_MISSING     = as.integer(is.na(YOJ)),
+      INCOME_MISSING  = as.integer(is.na(INCOME)),
+      HOME_VAL_MISSING= as.integer(is.na(HOME_VAL)),
+      CAR_AGE_MISSING = as.integer(is.na(CAR_AGE)),
+      JOB_MISSING     = as.integer(is.na(JOB) | JOB == ""),
+      AGE      = if_else(is.na(AGE),      medians$AGE,      AGE),
+      YOJ      = if_else(is.na(YOJ),      medians$YOJ,      YOJ),
+      INCOME   = if_else(is.na(INCOME),   medians$INCOME,   INCOME),
+      HOME_VAL = if_else(is.na(HOME_VAL), medians$HOME_VAL, HOME_VAL),
+      CAR_AGE  = if_else(is.na(CAR_AGE),  medians$CAR_AGE,  CAR_AGE),
+      JOB      = if_else(is.na(JOB) | JOB == "", job_mode,  JOB)
+    )
+}
+
+train <- impute_df(train)
+eval  <- impute_df(eval)
+```
+
+Missing-value flags are retained as binary indicator columns so the model
+can learn whether missingness itself is predictive.
+
+## Feature Engineering
+
+```{r feature-engineering}
+engineer_features <- function(df) {
+  df %>%
+    mutate(
+      # Log transforms for right-skewed money variables
+      LOG_INCOME   = log1p(INCOME),
+      LOG_HOME_VAL = log1p(HOME_VAL),
+      LOG_BLUEBOOK = log1p(BLUEBOOK),
+      LOG_OLDCLAIM = log1p(OLDCLAIM),
+
+      # Age risk: young (<25) or old (>70) drivers
+      AGE_RISK = as.integer(AGE < 25 | AGE > 70),
+
+      # Binary recodes
+      URBAN      = as.integer(str_detect(URBANICITY, "Urban")),
+      IS_REVOKED = as.integer(REVOKED == "Yes"),
+      IS_COMMERCIAL = as.integer(CAR_USE == "Commercial"),
+      HAS_KIDS_DRIVING = as.integer(KIDSDRIV > 0),
+      IS_RED_CAR = as.integer(RED_CAR == "yes"),
+      IS_SINGLE_PARENT = as.integer(PARENT1 == "Yes"),
+      IS_MARRIED = as.integer(MSTATUS == "Yes"),
+      IS_MALE    = as.integer(SEX == "M"),
+
+      # Claim density: average claim value per claim event
+      CLM_DENSITY = if_else(CLM_FREQ > 0, OLDCLAIM / CLM_FREQ, 0),
+
+      # Total risk score (additive heuristic)
+      RISK_SCORE = MVR_PTS + CLM_FREQ + IS_REVOKED * 3 + KIDSDRIV * 2,
+
+      # Car age bucket
+      CAR_AGE_NEW = as.integer(CAR_AGE <= 3),
+
+      # Education numeric encoding (ordinal)
+      EDU_LEVEL = case_when(
+        EDUCATION == "<High School" ~ 1,
+        EDUCATION == "z_High School" ~ 2,
+        EDUCATION == "Bachelors" ~ 3,
+        EDUCATION == "Masters" ~ 4,
+        EDUCATION == "PhD" ~ 5,
+        TRUE ~ 2
+      ),
+
+      # Factor variables for model use
+      TARGET_FLAG = factor(TARGET_FLAG)
+    )
+}
+
+train <- engineer_features(train)
+eval  <- engineer_features(eval)
+```
+
+## Prepare Crash-Only Subset for Linear Regression
+
+```{r crash-subset}
+train_crash <- train %>%
+  filter(TARGET_FLAG == 1) %>%
+  mutate(LOG_TARGET_AMT = log1p(TARGET_AMT))
+```
+
+
+# Build Models
+
+## Binary Logistic Regression (TARGET_FLAG)
+
+### Model 1: Core Risk Variables
+
+This model uses the most theoretically grounded predictors: driving record,
+demographics, and vehicle use.
+
+```{r logit-model1}
+logit1 <- glm(
+  TARGET_FLAG ~ MVR_PTS + CLM_FREQ + IS_REVOKED + KIDSDRIV +
+    AGE + TRAVTIME + IS_COMMERCIAL + URBAN + LOG_INCOME +
+    TIF + YOJ,
+  data   = train,
+  family = binomial(link = "logit")
+)
+
+summary(logit1)
+```
+
+### Model 2: Expanded with Engineered Features
+
+```{r logit-model2}
+logit2 <- glm(
+  TARGET_FLAG ~ MVR_PTS + CLM_FREQ + IS_REVOKED + KIDSDRIV +
+    AGE_RISK + TRAVTIME + IS_COMMERCIAL + URBAN +
+    LOG_INCOME + LOG_HOME_VAL + TIF + YOJ +
+    RISK_SCORE + CLM_DENSITY + EDU_LEVEL +
+    IS_MARRIED + IS_SINGLE_PARENT + HAS_KIDS_DRIVING +
+    CAR_AGE_MISSING + INCOME_MISSING,
+  data   = train,
+  family = binomial(link = "logit")
+)
+
+summary(logit2)
+```
+
+### Model 3: Stepwise Selection
+
+Starting from the full set of prepared features, stepwise AIC selection
+finds the most parsimonious subset.
+
+```{r}
+logit_full <- glm(
+  TARGET_FLAG ~ MVR_PTS + CLM_FREQ + IS_REVOKED + KIDSDRIV +
+    AGE + AGE_RISK + TRAVTIME + IS_COMMERCIAL + URBAN +
+    LOG_INCOME + LOG_HOME_VAL + LOG_BLUEBOOK + LOG_OLDCLAIM +
+    TIF + YOJ + RISK_SCORE + CLM_DENSITY + EDU_LEVEL +
+    IS_MARRIED + IS_MALE + IS_SINGLE_PARENT + HAS_KIDS_DRIVING +
+    IS_RED_CAR + CAR_AGE + CAR_AGE_NEW +
+    CAR_AGE_MISSING + INCOME_MISSING + HOME_VAL_MISSING +
+    AGE_MISSING + YOJ_MISSING,
+  data   = train,
+  family = binomial(link = "logit")
+)
+
+invisible(capture.output(
+  logit3 <- stepAIC(logit_full, direction = "both", trace = FALSE)
+))
+```
+
+```{r logit3-summary}
+summary(logit3)
+```
+
+## Multiple Linear Regression (TARGET_AMT)
+
+Models are fit on crash cases only since TARGET_AMT is undefined (zero)
+for non-crash records.
+
+### Model 1: Direct Predictors
+
+```{r lm-model1}
+lm1 <- lm(
+  LOG_TARGET_AMT ~ BLUEBOOK + CAR_AGE + MVR_PTS + CLM_FREQ +
+    TRAVTIME + URBAN + LOG_INCOME + LOG_OLDCLAIM,
+  data = train_crash
+)
+
+summary(lm1)
+```
+
+### Model 2: Engineered + Interaction Terms
+
+```{r lm-model2}
+lm2 <- lm(
+  LOG_TARGET_AMT ~ LOG_BLUEBOOK + CAR_AGE + MVR_PTS + CLM_FREQ +
+    TRAVTIME + URBAN + LOG_INCOME + LOG_OLDCLAIM +
+    RISK_SCORE + EDU_LEVEL + IS_COMMERCIAL +
+    AGE + CAR_AGE_NEW + CLM_DENSITY +
+    LOG_BLUEBOOK:CAR_AGE,
+  data = train_crash
+)
+
+summary(lm2)
+```
+
+
+
+# Select Models
+
+## Logistic Regression Evaluation
+
+```{r logit-eval-function}
+evaluate_logit <- function(model, data, threshold = 0.5, label = "") {
+  probs <- predict(model, newdata = data, type = "response")
+  preds <- factor(if_else(probs >= threshold, 1, 0), levels = c(0, 1))
+  actuals <- factor(as.integer(as.character(data$TARGET_FLAG)), levels = c(0, 1))
+
+  cm  <- confusionMatrix(preds, actuals, positive = "1")
+  roc_obj <- roc(actuals, probs, quiet = TRUE)
+
+  tibble(
+    Model       = label,
+    AIC         = AIC(model),
+    Accuracy    = cm$overall["Accuracy"],
+    Error_Rate  = 1 - cm$overall["Accuracy"],
+    Precision   = cm$byClass["Precision"],
+    Sensitivity = cm$byClass["Sensitivity"],
+    Specificity = cm$byClass["Specificity"],
+    F1          = cm$byClass["F1"],
+    AUC         = as.numeric(auc(roc_obj))
+  )
+}
+
+logit_results <- bind_rows(
+  evaluate_logit(logit1, train, label = "Logit 1: Core"),
+  evaluate_logit(logit2, train, label = "Logit 2: Engineered"),
+  evaluate_logit(logit3, train, label = "Logit 3: Stepwise")
+)
+
+logit_results %>%
+  mutate(across(where(is.numeric), ~round(.x, 4))) %>%
+  kable(caption = "Logistic Regression Model Comparison (Training Data)")
+```
+
+### Confusion Matrices
+
+```{r confusion-matrices}
+print_cm <- function(model, data, label) {
+  probs   <- predict(model, newdata = data, type = "response")
+  preds   <- factor(if_else(probs >= 0.5, 1, 0), levels = c(0, 1))
+  actuals <- factor(as.integer(as.character(data$TARGET_FLAG)), levels = c(0, 1))
+  cat("\n---", label, "---\n")
+  print(confusionMatrix(preds, actuals, positive = "1")$table)
+}
+
+print_cm(logit1, train, "Logit 1: Core")
+print_cm(logit2, train, "Logit 2: Engineered")
+print_cm(logit3, train, "Logit 3: Stepwise")
+```
+Rows are actual, columns are predicted. We care especially about false negatives 
+(missed crashes) since those are the costly misses for an insurer. The class 
+imbalance at 26.4% crash rate means all models lean toward predicting no crash.
+
+### ROC Curves
+
+```{r roc-curves}
+roc1 <- roc(as.integer(as.character(train$TARGET_FLAG)),
+            predict(logit1, train, type = "response"), quiet = TRUE)
+roc2 <- roc(as.integer(as.character(train$TARGET_FLAG)),
+            predict(logit2, train, type = "response"), quiet = TRUE)
+roc3 <- roc(as.integer(as.character(train$TARGET_FLAG)),
+            predict(logit3, train, type = "response"), quiet = TRUE)
+
+ggroc(list("Logit 1" = roc1, "Logit 2" = roc2, "Logit 3" = roc3)) +
+  geom_abline(slope = 1, intercept = 1, linetype = "dashed", color = "gray") +
+  labs(title = "ROC Curves - Logistic Models", color = "Model") +
+  theme_minimal()
+```
+
+Closer to the top-left corner is better; the diagonal is a random guess. All three 
+models beat chance meaningfully, with Logit 3 edging out on AUC. 
+
+## Linear Regression Evaluation
+
+```{r lm-eval}
+evaluate_lm <- function(model, data, label = "") {
+  preds   <- predict(model, newdata = data)
+  actuals <- data$LOG_TARGET_AMT
+  residuals <- actuals - preds
+  n <- length(actuals)
+  p <- length(coef(model)) - 1
+
+  ss_res  <- sum(residuals^2)
+  ss_tot  <- sum((actuals - mean(actuals))^2)
+  r2      <- 1 - ss_res / ss_tot
+  adj_r2  <- 1 - (1 - r2) * (n - 1) / (n - p - 1)
+  rmse    <- sqrt(mean(residuals^2))
+  f_stat  <- summary(model)$fstatistic[1]
+
+  tibble(
+    Model    = label,
+    R2       = round(r2, 4),
+    Adj_R2   = round(adj_r2, 4),
+    RMSE     = round(rmse, 4),
+    F_Stat   = round(f_stat, 2),
+    AIC      = round(AIC(model), 2)
+  )
+}
+
+bind_rows(
+  evaluate_lm(lm1, train_crash, "LM 1: Direct"),
+  evaluate_lm(lm2, train_crash, "LM 2: Engineered")
+) %>%
+  kable(caption = "Linear Regression Model Comparison (Crash Cases, Log Scale)")
+```
+
+### Residual Plots - Selected Linear Model
+
+```{r residual-plots, fig.height=7}
+par(mfrow = c(2, 2))
+plot(lm2, which = 1:4)
+par(mfrow = c(1, 1))
+```
+
+Residuals vs. Fitted checks for non-linearity, Q-Q checks normality, 
+Scale-Location checks constant variance, and Cook's Distance flags influential 
+outliers. Modeling on log(TARGET_AMT) rather than raw cost improves all four 
+considerably given the heavy right tail in crash payouts.
+
+### Multicollinearity Check
+
+```{r vif}
+vif(lm2) %>%
+  enframe(name = "Variable", value = "VIF") %>%
+  arrange(desc(VIF)) %>%
+  mutate(VIF = round(VIF, 2)) %>%
+  kable(caption = "Variance Inflation Factors - LM 2")
+```
+
+Variables with VIF above 5-10 warrant investigation. LOG_BLUEBOOK and its
+interaction term will naturally share variance; monitor but retain unless
+model stability is compromised.
+
+## Model Selection Rationale
+
+**Logistic Regression:** Logit 3 (stepwise) is selected as the final model.
+It achieves the lowest AIC and retains only variables with meaningful
+statistical support. The stepwise process removes noise variables while 
+preserving the important
+predictors (MVR_PTS, CLM_FREQ, REVOKED, KIDSDRIV, TRAVTIME).
+
+**Linear Regression:** LM 2 is selected. The interaction between vehicle value
+and car age is justified (an older high-value car may represent
+different risk than a new cheap one) and improves adjusted R². Residual plots
+show reasonably errors on the log scale.
+
+---
+
+# Predictions on Evaluation Data
+
+```{r predictions}
+eval_preds <- eval %>%
+  mutate(
+    # Logistic: probability and binary classification
+    P_CRASH    = predict(logit3, newdata = eval, type = "response"),
+    TARGET_FLAG_PRED = if_else(P_CRASH >= 0.5, 1L, 0L),
+
+    # Linear: predicted log cost, back-transformed; 0 for non-crash predictions
+    LOG_AMT_PRED   = predict(lm2, newdata = eval),
+    TARGET_AMT_PRED = if_else(
+      TARGET_FLAG_PRED == 1,
+      expm1(pmax(LOG_AMT_PRED, 0)),
+      0
+    )
+  )
+
+eval_preds %>%
+  select(INDEX, P_CRASH, TARGET_FLAG_PRED, TARGET_AMT_PRED) %>%
+  mutate(across(where(is.numeric), ~round(.x, 2))) %>%
+  head(20) %>%
+  kable(caption = "Sample Predictions on Evaluation Data (First 20 Rows)")
+```
+
+These are our final predictions on the 2,141 held-out evaluation records the 
+models have never seen. P_CRASH is the raw probability from Logit 3, 
+TARGET_FLAG_PRED is the 0/1 classification at the 0.5 threshold, and 
+TARGET_AMT_PRED is the dollar estimate from LM 2 （only 
+non-zero for predicted crashes）. If the predicted crash rate on evaluation lands 
+close to the 26.4%, that is a good sign the models are 
+generalizing and not just memorizing the training data.
+
+```{r save-predictions}
+eval_preds %>%
+  select(INDEX, P_CRASH, TARGET_FLAG_PRED, TARGET_AMT_PRED) %>%
+  write_csv("insurance_predictions.csv")
+
+cat("Predictions saved to insurance_predictions.csv\n")
+cat("Total eval records:", nrow(eval_preds), "\n")
+cat("Predicted crashes:", sum(eval_preds$TARGET_FLAG_PRED), "\n")
+cat("Predicted crash rate:", round(mean(eval_preds$TARGET_FLAG_PRED) * 100, 1), "%\n")
+```
+
+## Conclusion
+
+Logit 3 (stepwise) and LM 2 (engineered features with interaction) are our final selected models. The logistic model correctly identifies the key behavioral signals including driving record, claim history, revocations, and urbanicity. The linear model captures payout variation through vehicle value, claim history, and commute patterns. Predictions on the evaluation set are saved to insurance_predictions.csv.
+
+# Appendix: R Code
+
+All code chunks are included inline throughout this document with
+`echo = TRUE`. No separate appendix is needed.
